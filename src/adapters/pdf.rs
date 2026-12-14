@@ -1181,15 +1181,25 @@ where
 /// ASCII of a Latin run, in the Mincho face. The proportional faces set kana
 /// and punctuation narrower than an em, and a font object declares one width
 /// per character, so each kind of run needs an object of its own even where
-/// the glyphs drawn are the same.
-const JAPANESE_FACES: [(&str, &str); 6] = [
+/// the glyphs drawn are the same. `FV` draws upright vertical writing, the
+/// Mincho face with its glyphs stacked down the column.
+const JAPANESE_FACES: [(&str, &str); 7] = [
     ("FJ", "MS-Mincho"),
     ("FJP", "MS-Mincho"),
     ("FJG", "MS-Mincho"),
     ("FM", "MS-Mincho"),
     ("FP", "MS-PMincho"),
     ("FG", "MS-PGothic"),
+    ("FV", "MS-Mincho"),
 ];
+
+/// The resource that sets characters down a column rather than along a line.
+const VERTICAL_FACE: &str = "FV";
+
+/// How far the top of the em box lies above the baseline, in thousandths of
+/// an em: the vertical font's origin is put there, where vertical records
+/// place their characters.
+const VERTICAL_ORIGIN: u16 = 800;
 
 /// A Japanese font object whose widths are written after the pages.
 #[derive(Debug, Clone, Copy)]
@@ -1207,7 +1217,7 @@ struct CidFontIds {
 #[derive(Debug, Clone, Copy)]
 struct FontIds {
     latin: usize,
-    japanese: Option<[CidFontIds; 6]>,
+    japanese: Option<[CidFontIds; 7]>,
 }
 
 impl FontIds {
@@ -1257,7 +1267,8 @@ fn note_fonts(w: &mut Writer, cache: &mut Option<FontIds>, lang: Lang) -> FontId
               1 beginbfrange <0000> <FFFF> <0000> endbfrange\n\
               endcmap CMapName currentdict /CMap defineresource pop end end",
         );
-        ids.japanese = Some(JAPANESE_FACES.map(|(_, name)| {
+        ids.japanese = Some(JAPANESE_FACES.map(|(resource, name)| {
+            let direction = if resource == VERTICAL_FACE { 'V' } else { 'H' };
             let descriptor = w.add(format!(
                 "<< /Type /FontDescriptor /FontName /{name} /Flags 6 \
                  /FontBBox [-1000 -140 1000 859] /ItalicAngle 0 \
@@ -1266,7 +1277,7 @@ fn note_fonts(w: &mut Writer, cache: &mut Option<FontIds>, lang: Lang) -> FontId
             let descendant = w.reserve();
             let font = w.add(format!(
                 "<< /Type /Font /Subtype /Type0 /BaseFont /{name} \
-                 /Encoding /UniJIS-UTF16-H /DescendantFonts [{descendant} 0 R] \
+                 /Encoding /UniJIS-UTF16-{direction} /DescendantFonts [{descendant} 0 R] \
                  /ToUnicode {to_unicode} 0 R >>"
             ));
             CidFontIds {
@@ -1293,14 +1304,20 @@ fn finish_fonts(w: &mut Writer, ids: &FontIds, advances: &Advances) {
     );
     if let Some(japanese) = &ids.japanese {
         for ((resource, name), cid) in JAPANESE_FACES.iter().zip(japanese) {
+            // 縦書きの字は1字ずつ置き、各字の原点は記録どおりの位置にある。
+            // 字送りは全角で、横幅は字形を列の中央へ寄せるためだけに使う。
+            let metrics = if *resource == VERTICAL_FACE {
+                format!(" /DW2 [{VERTICAL_ORIGIN} -1000]")
+            } else {
+                advances.cid_widths(resource)
+            };
             w.set(
                 cid.descendant,
                 format!(
                     "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} \
                      /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 4 >> \
-                     /FontDescriptor {} 0 R /DW 1000{} >>",
+                     /FontDescriptor {} 0 R /DW 1000{metrics} >>",
                     cid.descriptor,
-                    advances.cid_widths(resource)
                 ),
             );
         }
@@ -3226,9 +3243,14 @@ fn draw_text(
             (FontKind::JapaneseProportionalGothic, false) => "/FJG",
             (_, false) => "/FJ",
         };
+        // 正立の縦書きでは、明朝で描く字を縦書き用のフォントへ回す。
+        // 読み手は字を列に沿って続けて読み、縦書き用の字形も選ばれる。
+        let vertical = upright_vertical && matches!(text_font, "/FM" | "/FJP" | "/FJG" | "/FJ");
+        let text_font = if vertical { "/FV" } else { text_font };
         // 埋め込みフォントは自身の字幅を持つ。名前だけのフォントは、
         // 原本の字送りから宣言幅を決めるため符号を控える。
         let width_key = match (font, embedded_latin) {
+            _ if vertical => None,
             (Some(_), true) => None,
             (_, false) => japan1_cid(*ch).map(|cid| (&text_font[1..], cid)),
             (None, true) => Some(("FA", *ch as u16)),
@@ -3264,8 +3286,19 @@ fn draw_text(
             // Bold without a bold face: stroke the outline a little.
             out.push_str(&format!("2 Tr {} RG {:.2} w\n", colour(t.rgb), size * 0.03));
         }
+        // 縦書きフォントの原点は全角の枠の上端中央にあり、字形はそこから
+        // 左下へずらして描かれる。横書きと同じ位置に字形を置くため、原点を
+        // 同じだけ右上へ移す。
+        let (tx, ty) = if vertical {
+            (
+                x + size * 0.5,
+                base_y + size * f32::from(VERTICAL_ORIGIN) / 1000.0,
+            )
+        } else {
+            (x, base_y)
+        };
         out.push_str(&format!(
-            "{c:.5} {s:.5} {:.5} {c:.5} {x:.2} {base_y:.2} Tm {hex} Tj\n",
+            "{c:.5} {s:.5} {:.5} {c:.5} {tx:.2} {ty:.2} Tm {hex} Tj\n",
             -s
         ));
         if t.bold {
@@ -3655,14 +3688,19 @@ mod width_tests {
     }
 
     fn draw(t: &Text, advances: &mut Advances) -> String {
+        draw_in(t, false, advances)
+    }
+
+    fn draw_in(t: &Text, upright_vertical: bool, advances: &mut Advances) -> String {
         let mut out = String::new();
         draw_text(
             t,
             |x| x,
-            |y| y,
+            // PDF space runs upward from the foot of a 200-unit page.
+            |y| 200.0 - y,
             1.0,
             1.0,
-            false,
+            upright_vertical,
             &mut out,
             None,
             &mut BTreeMap::new(),
@@ -3743,6 +3781,31 @@ mod width_tests {
         // Drawn, so known, but its advance along x is not its width; kana
         // CIDs lie above the half-width range and keep the default.
         assert_eq!(advances.cid_widths("FJP"), "");
+    }
+
+    #[test]
+    fn upright_vertical_writing_goes_down_a_column_in_the_vertical_font() {
+        let mut advances = Advances::default();
+        let mut out = String::new();
+        for (i, ch) in "縦、".chars().enumerate() {
+            let mut t = run(&ch.to_string(), FontKind::Japanese, &[50.0], 10.0);
+            t.y = 100.0 + 10.0 * i as f32;
+            t.escapement = 2700;
+            out.push_str(&draw_in(&t, true, &mut advances));
+        }
+        // The record gives the top of the em box; the glyphs sit where the
+        // horizontal font put them, with the origin moved to the top centre.
+        assert!(
+            out.contains(
+                "/FV 10.00 Tf\n1.00000 0.00000 -0.00000 1.00000 55.00 100.00 Tm <7E26> Tj"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("55.00 90.00 Tm <3001> Tj"), "{out}");
+        assert!(!out.contains("/FM"), "{out}");
+        // A column says nothing of how wide its characters are.
+        assert!(advances.seen.is_empty() && advances.ends.is_empty());
+        assert_eq!(advances.tail.map(|t| t.key), None);
     }
 
     #[test]
