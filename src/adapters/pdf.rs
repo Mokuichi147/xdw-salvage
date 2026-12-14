@@ -15,14 +15,6 @@ use crate::domain::rendering::{
 use crate::domain::{DisplayPage, Document};
 use crate::infrastructure::{deflate, jpeg, ttf, LzhMetafileDecoder, MagicAttachmentScanner};
 
-type FontIds = (
-    usize,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-);
-
 /// How to treat pages whose image cannot be recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
@@ -501,6 +493,7 @@ where
     let embedded = opts.font.as_ref().map(|_| w.reserve());
     let mut used_glyphs: BTreeMap<u16, char> = BTreeMap::new();
     let mut glyph_widths: BTreeMap<u16, u16> = BTreeMap::new();
+    let mut advances = Advances::default();
     // The PDF text operands use the remapped IDs from the subset. Validate the
     // font once before drawing so a font that the subsetter cannot read falls
     // back to full-font embedding without invalidating those IDs.
@@ -567,6 +560,7 @@ where
     if display_mode {
         for display in &doc.display_pages {
             page_no += 1;
+            advances.new_page();
             let rendered = draw_display_page(
                 &mut w,
                 data,
@@ -578,6 +572,7 @@ where
                 opts.font.as_deref(),
                 &mut used_glyphs,
                 &mut glyph_widths,
+                &mut advances,
                 &mut glyph_remapper,
             );
             let mut content = rendered.content;
@@ -600,19 +595,7 @@ where
                 } else {
                     opts.lang
                 };
-                let (latin, cjk, mincho, pmincho, pgothic) =
-                    note_fonts(&mut w, &mut font_id, font_lang);
-                match (embedded, font_lang) {
-                    (Some(id), Lang::Japanese) => format!(
-                        "/FA {id} 0 R /FJ {} 0 R /FM {} 0 R /FP {} 0 R /FG {} 0 R",
-                        cjk.expect("Japanese font"),
-                        mincho.expect("MS Mincho font"),
-                        pmincho.expect("MS P Mincho font"),
-                        pgothic.expect("MS P Gothic font")
-                    ),
-                    (Some(id), Lang::English) => format!("/FA {id} 0 R"),
-                    (None, _) => font_resources(latin, cjk, mincho, pmincho, pgothic),
-                }
+                note_fonts(&mut w, &mut font_id, font_lang).resources(embedded)
             } else {
                 String::new()
             };
@@ -650,6 +633,7 @@ where
             if merge_label[ordinal] {
                 continue;
             }
+            advances.new_page();
             page_no += 1;
             // Quarter-turned pages are emitted with their displayed paper
             // dimensions.  A `/Rotate` flag on the original portrait box
@@ -705,6 +689,7 @@ where
                             opts.font.as_deref(),
                             &mut used_glyphs,
                             &mut glyph_widths,
+                            &mut advances,
                             &mut glyph_remapper,
                             p.rotation,
                         )
@@ -716,24 +701,8 @@ where
                         }
                     };
                     if over.pictures > 0 {
-                        let fonts = match embedded {
-                            Some(id) => {
-                                let (_, cjk, mincho, pmincho, pgothic) =
-                                    note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                                format!(
-                                    "/FA {id} 0 R /FJ {} 0 R /FM {} 0 R /FP {} 0 R /FG {} 0 R",
-                                    cjk.expect("Japanese font"),
-                                    mincho.expect("MS Mincho font"),
-                                    pmincho.expect("MS P Mincho font"),
-                                    pgothic.expect("MS P Gothic font")
-                                )
-                            }
-                            None => {
-                                let (latin, cjk, mincho, pmincho, pgothic) =
-                                    note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                                font_resources(latin, cjk, mincho, pmincho, pgothic)
-                            }
-                        };
+                        let fonts =
+                            note_fonts(&mut w, &mut font_id, Lang::Japanese).resources(embedded);
                         let cid = w.add_stream("<< >>".to_string(), overlay.as_bytes());
                         let pid = w.add(format!(
                         "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {pw:.2} {ph:.2}]{rotate} \
@@ -829,30 +798,14 @@ where
                                 opts.font.as_deref(),
                                 &mut used_glyphs,
                                 &mut glyph_widths,
+                                &mut advances,
                                 &mut glyph_remapper,
                             );
                             drawn_glyphs += drawn.glyphs;
                         }
                     }
                     let fonts = if drawn_glyphs > 0 {
-                        match embedded {
-                            Some(id) => {
-                                let (_, cjk, mincho, pmincho, pgothic) =
-                                    note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                                format!(
-                                    "/FA {id} 0 R /FJ {} 0 R /FM {} 0 R /FP {} 0 R /FG {} 0 R",
-                                    cjk.expect("Japanese font"),
-                                    mincho.expect("MS Mincho font"),
-                                    pmincho.expect("MS P Mincho font"),
-                                    pgothic.expect("MS P Gothic font")
-                                )
-                            }
-                            None => {
-                                let (latin, cjk, mincho, pmincho, pgothic) =
-                                    note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                                font_resources(latin, cjk, mincho, pmincho, pgothic)
-                            }
-                        }
+                        note_fonts(&mut w, &mut font_id, Lang::Japanese).resources(embedded)
                     } else {
                         String::new()
                     };
@@ -910,6 +863,7 @@ where
                         opts.font.as_deref(),
                         &mut used_glyphs,
                         &mut glyph_widths,
+                        &mut advances,
                         &mut glyph_remapper,
                         None,
                     );
@@ -934,29 +888,14 @@ where
                         opts.font.as_deref(),
                         &mut used_glyphs,
                         &mut glyph_widths,
+                        &mut advances,
                         &mut glyph_remapper,
                         p.rotation,
                     );
                     let (glyphs, placed) =
                         (drawn.glyphs + over.glyphs, drawn.pictures + over.pictures);
-                    let fonts = match embedded {
-                        Some(id) => {
-                            let (_, cjk, mincho, pmincho, pgothic) =
-                                note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                            format!(
-                                "/FA {id} 0 R /FJ {} 0 R /FM {} 0 R /FP {} 0 R /FG {} 0 R",
-                                cjk.expect("Japanese font"),
-                                mincho.expect("MS Mincho font"),
-                                pmincho.expect("MS P Mincho font"),
-                                pgothic.expect("MS P Gothic font")
-                            )
-                        }
-                        None => {
-                            let (latin, cjk, mincho, pmincho, pgothic) =
-                                note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                            font_resources(latin, cjk, mincho, pmincho, pgothic)
-                        }
-                    };
+                    let fonts =
+                        note_fonts(&mut w, &mut font_id, Lang::Japanese).resources(embedded);
 
                     let cid = w.add_stream("<< >>".to_string(), content.as_bytes());
                     let pid = w.add(format!(
@@ -988,8 +927,7 @@ where
                     } else {
                         Lang::Japanese
                     };
-                    let (latin, cjk, mincho, pmincho, pgothic) =
-                        note_fonts(&mut w, &mut font_id, overlay_lang);
+                    let ids = note_fonts(&mut w, &mut font_id, overlay_lang);
                     let mut content = String::new();
                     let mut xobjects = String::new();
                     let over = if opts.decode && !p.overlays.is_empty() {
@@ -1008,6 +946,7 @@ where
                             opts.font.as_deref(),
                             &mut used_glyphs,
                             &mut glyph_widths,
+                            &mut advances,
                             &mut glyph_remapper,
                             p.rotation,
                         )
@@ -1019,20 +958,8 @@ where
                         }
                     };
                     if over.painted {
-                        let fonts = match embedded {
-                            Some(id) => {
-                                let (_, cjk, mincho, pmincho, pgothic) =
-                                    note_fonts(&mut w, &mut font_id, Lang::Japanese);
-                                format!(
-                                    "/FA {id} 0 R /FJ {} 0 R /FM {} 0 R /FP {} 0 R /FG {} 0 R",
-                                    cjk.expect("Japanese font"),
-                                    mincho.expect("MS Mincho font"),
-                                    pmincho.expect("MS P Mincho font"),
-                                    pgothic.expect("MS P Gothic font")
-                                )
-                            }
-                            None => font_resources(latin, cjk, mincho, pmincho, pgothic),
-                        };
+                        let fonts =
+                            note_fonts(&mut w, &mut font_id, Lang::Japanese).resources(embedded);
                         let cid = w.add_stream("<< >>".to_string(), content.as_bytes());
                         let pid = w.add(format!(
                         "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {pw:.2} {ph:.2}]{rotate} \
@@ -1066,7 +993,7 @@ where
                     let pid = w.add(format!(
                     "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {pw:.2} {ph:.2}]{rotate} \
                      /Resources << /Font << {} >>{} >> /Contents {cid} 0 R >>",
-                    font_resources(latin, cjk, mincho, pmincho, pgothic),
+                    ids.resources(None),
                     if xobjects.is_empty() {
                         String::new()
                     } else {
@@ -1083,7 +1010,7 @@ where
     }
 
     if kids.is_empty() {
-        let (latin, cjk, mincho, pmincho, pgothic) = note_fonts(&mut w, &mut font_id, opts.lang);
+        let ids = note_fonts(&mut w, &mut font_id, opts.lang);
         let content = placeholder_content(A4.0, A4.1, 0, opts.lang);
         let cid = w.add_stream("<< >>".to_string(), content.as_bytes());
         let pid = w.add(format!(
@@ -1091,9 +1018,15 @@ where
              /Resources << /Font << {} >> >> /Contents {cid} 0 R >>",
             A4.0,
             A4.1,
-            font_resources(latin, cjk, mincho, pmincho, pgothic)
+            ids.resources(None)
         ));
         kids.push(pid);
+    }
+
+    // The system faces were referenced while the pages were drawn; their
+    // widths are written now that every character they carry has been seen.
+    if let Some(ids) = font_id {
+        finish_fonts(&mut w, &ids, &advances);
     }
 
     if let (Some(id), Some(font)) = (embedded, opts.font.as_deref()) {
@@ -1240,10 +1173,61 @@ where
     (w.finish(root, Some(info_id)), report)
 }
 
-/// The fonts a placeholder note may need: always Helvetica, plus a Japanese
-/// face when one is asked for.
+/// The PDF resource name and the system face of each Japanese font object.
 ///
-/// The Japanese face is a Windows system font rather than an embedded font,
+/// `FM` draws the whole of a run set in the fixed-pitch Mincho face. `FP`
+/// and `FG` draw the ASCII of runs in the proportional faces, while `FJP`
+/// and `FJG` draw the rest of those runs, and `FJ` the characters outside
+/// ASCII of a Latin run, in the Mincho face. The proportional faces set kana
+/// and punctuation narrower than an em, and a font object declares one width
+/// per character, so each kind of run needs an object of its own even where
+/// the glyphs drawn are the same.
+const JAPANESE_FACES: [(&str, &str); 6] = [
+    ("FJ", "MS-Mincho"),
+    ("FJP", "MS-Mincho"),
+    ("FJG", "MS-Mincho"),
+    ("FM", "MS-Mincho"),
+    ("FP", "MS-PMincho"),
+    ("FG", "MS-PGothic"),
+];
+
+/// A Japanese font object whose widths are written after the pages.
+#[derive(Debug, Clone, Copy)]
+struct CidFontIds {
+    font: usize,
+    descendant: usize,
+    descriptor: usize,
+}
+
+/// The system fonts a document refers to.
+///
+/// Their widths depend on every character the document sets in them, so the
+/// objects that carry the widths are reserved here and written by
+/// [`finish_fonts`] once the last page has been drawn.
+#[derive(Debug, Clone, Copy)]
+struct FontIds {
+    latin: usize,
+    japanese: Option<[CidFontIds; 6]>,
+}
+
+impl FontIds {
+    /// The entries of a page's font resource dictionary. An embedded font,
+    /// when there is one, takes the place of Helvetica for Latin runs.
+    fn resources(&self, embedded: Option<usize>) -> String {
+        let mut fonts = format!("/FA {} 0 R", embedded.unwrap_or(self.latin));
+        if let Some(japanese) = &self.japanese {
+            for ((name, _), ids) in JAPANESE_FACES.iter().zip(japanese) {
+                fonts.push_str(&format!(" /{name} {} 0 R", ids.font));
+            }
+        }
+        fonts
+    }
+}
+
+/// The fonts a page may need: always Helvetica, plus the Japanese faces when
+/// they are asked for.
+///
+/// The Japanese faces are Windows system fonts rather than embedded fonts,
 /// which keeps the file small but leaves the glyphs to the reader. The modern
 /// UTF-16 CMap covers the Japanese Unicode mappings used by current PDF
 /// readers. Readers without the mapping installed draw nothing at all for
@@ -1251,93 +1235,426 @@ where
 /// reader can show. A placeholder that renders blank would be worse than a
 /// clumsy one.
 fn note_fonts(w: &mut Writer, cache: &mut Option<FontIds>, lang: Lang) -> FontIds {
-    if let Some(ids) = *cache {
-        return ids;
-    }
-    let latin = w.add(
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
-         /Encoding /WinAnsiEncoding >>"
-            .to_string(),
-    );
-    let cjk = match lang {
-        Lang::English => None,
-        Lang::Japanese => {
-            let descriptor = w.add(
-                "<< /Type /FontDescriptor /FontName /MS-Mincho /Flags 6 \
+    let mut ids = match *cache {
+        Some(ids) => ids,
+        None => FontIds {
+            latin: w.reserve(),
+            japanese: None,
+        },
+    };
+    if lang == Lang::Japanese && ids.japanese.is_none() {
+        // Without an embedded font, a reader that lacks the Japanese
+        // character collection draws nothing and, worse, copies nothing.
+        // A ToUnicode map costs a few hundred bytes and makes the text
+        // selectable and searchable even then. The codes are UTF-16 units,
+        // so the mapping is the identity.
+        let to_unicode = w.add_stream(
+            "<< >>".to_string(),
+            b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+              /CMapName /Identity-UCS def /CMapType 2 def\n\
+              /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+              1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+              1 beginbfrange <0000> <FFFF> <0000> endbfrange\n\
+              endcmap CMapName currentdict /CMap defineresource pop end end",
+        );
+        ids.japanese = Some(JAPANESE_FACES.map(|(_, name)| {
+            let descriptor = w.add(format!(
+                "<< /Type /FontDescriptor /FontName /{name} /Flags 6 \
                  /FontBBox [-1000 -140 1000 859] /ItalicAngle 0 \
                  /Ascent 859 /Descent -140 /CapHeight 679 /StemV 1000 >>"
-                    .to_string(),
-            );
-            let descendant = w.add(format!(
-                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /MS-Mincho \
-                 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 4 >> \
-                 /FontDescriptor {descriptor} 0 R /DW 1000 >>"
             ));
-            // Without an embedded font, a reader that lacks the Japanese
-            // character collection draws nothing and, worse, copies nothing.
-            // A ToUnicode map costs a few hundred bytes and makes the text
-            // selectable and searchable even then. The codes are UTF-16 units,
-            // so the mapping is the identity.
-            let to_unicode = w.add_stream(
-                "<< >>".to_string(),
-                b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
-                  /CMapName /Identity-UCS def /CMapType 2 def\n\
-                  /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
-                  1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
-                  1 beginbfrange <0000> <FFFF> <0000> endbfrange\n\
-                  endcmap CMapName currentdict /CMap defineresource pop end end",
-            );
-            Some(w.add(format!(
-                "<< /Type /Font /Subtype /Type0 /BaseFont /MS-Mincho \
+            let descendant = w.reserve();
+            let font = w.add(format!(
+                "<< /Type /Font /Subtype /Type0 /BaseFont /{name} \
                  /Encoding /UniJIS-UTF16-H /DescendantFonts [{descendant} 0 R] \
                  /ToUnicode {to_unicode} 0 R >>"
-            )))
-        }
-    };
-    let mincho = match lang {
-        Lang::English => None,
-        Lang::Japanese => Some(named_japanese_font(w, "MS-Mincho")),
-    };
-    let pmincho = match lang {
-        Lang::English => None,
-        Lang::Japanese => Some(named_japanese_font(w, "MS-PMincho")),
-    };
-    let pgothic = match lang {
-        Lang::English => None,
-        Lang::Japanese => Some(named_japanese_font(w, "MS-PGothic")),
-    };
-    *cache = Some((latin, cjk, mincho, pmincho, pgothic));
-    (latin, cjk, mincho, pmincho, pgothic)
+            ));
+            CidFontIds {
+                font,
+                descendant,
+                descriptor,
+            }
+        }));
+    }
+    *cache = Some(ids);
+    ids
 }
 
-/// A Japanese system face used by a source text run.  It is deliberately
-/// separate from the comparison face (`/FJ`): the latter may be HeiseiMin-W3,
-/// while ASCII punctuation in a source MS-Mincho run must retain its original
-/// font metrics and glyph design.
-fn named_japanese_font(w: &mut Writer, name: &str) -> usize {
-    let descriptor = w.add(format!(
-        "<< /Type /FontDescriptor /FontName /{name} /Flags 6 \
-         /ItalicAngle 0 /Ascent 859 /Descent -140 /CapHeight 679 /StemV 1000 >>"
-    ));
-    let descendant = w.add(format!(
-        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} \
-         /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 4 >> \
-         /FontDescriptor {descriptor} 0 R /DW 1000 >>"
-    ));
-    let to_unicode = w.add_stream(
-        "<< >>".to_string(),
-        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
-          /CMapName /Identity-UCS def /CMapType 2 def\n\
-          /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
-          1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
-          1 beginbfrange <0000> <FFFF> <0000> endbfrange\n\
-          endcmap CMapName currentdict /CMap defineresource pop end end",
+/// Write the font objects [`note_fonts`] reserved, with the widths the
+/// document's own text showed them to have.
+fn finish_fonts(w: &mut Writer, ids: &FontIds, advances: &Advances) {
+    w.set(
+        ids.latin,
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+             /Encoding /WinAnsiEncoding{} >>",
+            advances.latin_widths()
+        ),
     );
-    w.add(format!(
-        "<< /Type /Font /Subtype /Type0 /BaseFont /{name} \
-         /Encoding /UniJIS-UTF16-H /DescendantFonts [{descendant} 0 R] \
-         /ToUnicode {to_unicode} 0 R >>"
-    ))
+    if let Some(japanese) = &ids.japanese {
+        for ((resource, name), cid) in JAPANESE_FACES.iter().zip(japanese) {
+            w.set(
+                cid.descendant,
+                format!(
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} \
+                     /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 4 >> \
+                     /FontDescriptor {} 0 R /DW 1000{} >>",
+                    cid.descriptor,
+                    advances.cid_widths(resource)
+                ),
+            );
+        }
+    }
+}
+
+/// How far the source moved on after each character, for the fonts this tool
+/// names rather than embeds.
+///
+/// A reader that extracts, searches or selects text walks the glyphs using
+/// the widths the font declares, and starts a new word where a glyph overlaps
+/// the one before it by more than a little. A named Japanese font with no
+/// widths of its own counts every character as an em wide, so the half-width
+/// digits of a Japanese run, or the kana of a proportional face, each came
+/// out as a word of one character. The advances the source recorded are the
+/// widths its face really has, so they decide the declared widths. The
+/// glyphs are still placed one by one, so the widths change what is
+/// extracted and not where anything is drawn.
+#[derive(Debug, Default)]
+struct Advances {
+    /// Advances in thousandths of an em, by font resource and character code.
+    /// A character that was drawn but never followed has no advances.
+    seen: BTreeMap<WidthKey, Vec<u16>>,
+    /// For a character that ended a run, the shortest distance to the start
+    /// of a later run on the same line. The glyph is no wider than that,
+    /// though the distance may include a space after it.
+    ends: BTreeMap<WidthKey, u16>,
+    /// The last character of the last horizontal run drawn on this page.
+    tail: Option<Tail>,
+}
+
+/// Where a run's last character was placed, to measure how far on the next
+/// run on the same line begins.
+#[derive(Debug, Clone, Copy)]
+struct Tail {
+    key: WidthKey,
+    x: f32,
+    y: f32,
+    size: f32,
+}
+
+/// A font resource name, without its slash, and a character code in it: a
+/// CID for the Japanese fonts, a byte for Helvetica.
+type WidthKey = (&'static str, u16);
+
+impl Advances {
+    /// The narrowest and widest width declared from what was seen. A wider
+    /// advance is spacing added between characters, not the glyph's own.
+    const NARROWEST: u16 = 100;
+    const WIDEST: u16 = 1000;
+    /// The CIDs below this one are the half-width and proportional glyphs.
+    const HALF_WIDTH_CIDS: u16 = 633;
+
+    fn drawn(&mut self, font: &'static str, code: u16) {
+        self.seen.entry((font, code)).or_default();
+    }
+
+    /// Forget the last run, so that a run on the next page is not measured
+    /// against one on this page.
+    fn new_page(&mut self) {
+        self.tail = None;
+    }
+
+    /// The run about to start at `x`, on the baseline `y` at `size`, may
+    /// continue the line the last run ended on.
+    fn continue_line(&mut self, x: f32, y: f32, size: f32) {
+        let Some(tail) = self.tail.take() else {
+            return;
+        };
+        if (tail.y - y).abs() > size * 0.01 || (tail.size - size).abs() > size * 0.01 {
+            return;
+        }
+        let advance = (x - tail.x) / size * 1000.0;
+        if (1.0..2000.0).contains(&advance) {
+            let advance = advance.round() as u16;
+            self.ends
+                .entry(tail.key)
+                .and_modify(|end| *end = (*end).min(advance))
+                .or_insert(advance);
+        }
+    }
+
+    /// The width for a character no run showed followed by another: the
+    /// `guess`, unless the character ended a run that the next one on its
+    /// line began closer to than that.
+    fn unseen_width(&self, key: WidthKey, guess: u16) -> u16 {
+        self.ends
+            .get(&key)
+            .map_or(guess, |&end| end.min(guess))
+            .clamp(Self::NARROWEST, Self::WIDEST)
+    }
+
+    fn observe(&mut self, font: &'static str, code: u16, advance: f32) {
+        // Twice an em or more is a gap in the text, which says nothing of
+        // the glyph before it.
+        if advance.is_finite() && advance > 0.0 && advance < 2000.0 {
+            self.seen
+                .entry((font, code))
+                .or_default()
+                .push(advance.round() as u16);
+        }
+    }
+
+    /// How far short of the next character a glyph may end, and how far
+    /// into it a glyph may reach, while still being read as part of the
+    /// same word. Both are kept small enough to be safe with any reader.
+    const GAP: usize = 80;
+    const OVERLAP: usize = 180;
+
+    /// The width to declare for one character of one font.
+    ///
+    /// Several source faces, or one face set both proportionally and on a
+    /// fixed pitch, can share one font object, so the advances of a character
+    /// can cluster around more than one value and no single width matches
+    /// them all. A reader tolerates a glyph that ends a little short of the
+    /// next one and, more readily, one that overlaps it a little, so the
+    /// width chosen is one that keeps as many of the advances seen as
+    /// possible within those tolerances, and among such widths the one
+    /// nearest the median advance.
+    fn width(observed: &[u16]) -> Option<u16> {
+        if observed.is_empty() {
+            return None;
+        }
+        // An advance `a` is kept whole by any width in a - GAP ..= a + OVERLAP.
+        // Advances are below 2000, so the widths worth trying are few enough
+        // to count one by one.
+        let span = 2000 + Self::OVERLAP + 1;
+        let mut change = vec![0i32; span + 1];
+        for &a in observed {
+            let a = a as usize;
+            change[a.saturating_sub(Self::GAP)] += 1;
+            change[(a + Self::OVERLAP + 1).min(span)] -= 1;
+        }
+        let mut cover = Vec::with_capacity(span);
+        let mut running = 0;
+        for delta in &change[..span] {
+            running += delta;
+            cover.push(running);
+        }
+        let best = *cover.iter().max()?;
+        let mut sorted = observed.to_vec();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2] as usize;
+        let width = (0..span)
+            .filter(|&w| cover[w] == best)
+            .min_by_key(|&w| w.abs_diff(median))?;
+        Some((width as u16).clamp(Self::NARROWEST, Self::WIDEST))
+    }
+
+    fn of(&self, font: &'static str) -> impl Iterator<Item = (u16, &[u16])> {
+        self.seen
+            .range((font, 0)..=(font, u16::MAX))
+            .map(|(&(_, code), observed)| (code, observed.as_slice()))
+    }
+
+    /// ` /W [...]` for a Japanese font, or nothing when every character it
+    /// drew is as wide as the default.
+    ///
+    /// A character never seen followed by another still gets a width when
+    /// its CID is in the half-width part of the collection: half an em is
+    /// right for the fixed faces and far closer than a whole one for the
+    /// proportional faces. Either guess gives way to a shorter distance to
+    /// the next run on the line.
+    fn cid_widths(&self, font: &'static str) -> String {
+        let mut groups: Vec<(u16, Vec<u16>)> = Vec::new();
+        for (cid, observed) in self.of(font) {
+            let guess = if cid < Self::HALF_WIDTH_CIDS {
+                500
+            } else {
+                1000
+            };
+            let width = match Self::width(observed) {
+                Some(width) => width,
+                None => self.unseen_width((font, cid), guess),
+            };
+            if width == 1000 {
+                continue;
+            }
+            match groups.last_mut() {
+                Some((first, widths)) if *first as usize + widths.len() == cid as usize => {
+                    widths.push(width)
+                }
+                _ => groups.push((cid, vec![width])),
+            }
+        }
+        if groups.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(" /W [");
+        for (first, widths) in groups {
+            let widths: Vec<String> = widths.iter().map(u16::to_string).collect();
+            out.push_str(&format!("{first} [{}] ", widths.join(" ")));
+        }
+        out.pop();
+        out.push(']');
+        out
+    }
+
+    /// `/FirstChar ... /Widths [...]` for Helvetica, or nothing when no
+    /// Latin run showed how wide its characters are, which leaves each
+    /// reader its own Helvetica widths.
+    ///
+    /// The widths run over the codes that were drawn. A code that no run
+    /// showed followed by another takes the middle of the widths found, a
+    /// better guess for the same text than any fixed table, or less where
+    /// the next run on its line began sooner.
+    fn latin_widths(&self) -> String {
+        let drawn: Vec<(u16, Option<u16>)> = self
+            .of("FA")
+            .filter(|(code, _)| (32..=126).contains(code))
+            .map(|(code, observed)| (code, Self::width(observed)))
+            .collect();
+        let mut sorted: Vec<u16> = drawn.iter().filter_map(|&(_, width)| width).collect();
+        if sorted.is_empty() {
+            return String::new();
+        }
+        sorted.sort_unstable();
+        let middle = sorted[sorted.len() / 2];
+        let (first, last) = (drawn[0].0, drawn[drawn.len() - 1].0);
+        let mut widths = vec![middle; (last - first + 1) as usize];
+        for (code, width) in drawn {
+            widths[(code - first) as usize] =
+                width.unwrap_or_else(|| self.unseen_width(("FA", code), middle));
+        }
+        let widths: Vec<String> = widths.iter().map(u16::to_string).collect();
+        format!(
+            " /FirstChar {first} /LastChar {last} /Widths [{}]",
+            widths.join(" ")
+        )
+    }
+}
+
+/// The Adobe-Japan1 CID that the `UniJIS-UTF16-H` CMap gives a character,
+/// for the characters whose width can differ from an em: Latin, kana,
+/// punctuation, and the full- and half-width forms. Kanji are always an em
+/// wide, which the fonts' default width already says, so they are left out.
+fn japan1_cid(ch: char) -> Option<u16> {
+    // (first code point, last code point, CID of the first)
+    const RANGES: &[(u16, u16, u16)] = &[
+        (0x0020, 0x005B, 1),
+        (0x005C, 0x005C, 97),
+        (0x005D, 0x007B, 62),
+        (0x007C, 0x007C, 99),
+        (0x007D, 0x007D, 94),
+        (0x007E, 0x007E, 100),
+        (0x00A0, 0x00A0, 1),
+        (0x00A1, 0x00A3, 101),
+        (0x00A4, 0x00A4, 107),
+        (0x00A5, 0x00A5, 61),
+        (0x00A6, 0x00A6, 93),
+        (0x00A7, 0x00A7, 720),
+        (0x00A8, 0x00A8, 647),
+        (0x00A9, 0x00A9, 152),
+        (0x00AA, 0x00AA, 140),
+        (0x00AB, 0x00AB, 109),
+        (0x00AC, 0x00AC, 153),
+        (0x00AD, 0x00AD, 151),
+        (0x00AE, 0x00AE, 154),
+        (0x00AF, 0x00AF, 129),
+        (0x00B0, 0x00B0, 707),
+        (0x00B1, 0x00B1, 694),
+        (0x00B2, 0x00B3, 157),
+        (0x00B4, 0x00B4, 645),
+        (0x00B5, 0x00B5, 159),
+        (0x00B6, 0x00B6, 778),
+        (0x00B7, 0x00B7, 117),
+        (0x00B8, 0x00B8, 134),
+        (0x00B9, 0x00B9, 160),
+        (0x00BA, 0x00BA, 144),
+        (0x00BB, 0x00BB, 123),
+        (0x00BC, 0x00BE, 161),
+        (0x00BF, 0x00BF, 126),
+        (0x00C0, 0x00C5, 164),
+        (0x00C6, 0x00C6, 139),
+        (0x00C7, 0x00D6, 170),
+        (0x00D7, 0x00D7, 695),
+        (0x00D8, 0x00D8, 142),
+        (0x00D9, 0x00DE, 187),
+        (0x00DF, 0x00DF, 150),
+        (0x00E0, 0x00E5, 193),
+        (0x00E6, 0x00E6, 145),
+        (0x00E7, 0x00F6, 199),
+        (0x00F7, 0x00F7, 696),
+        (0x00F8, 0x00F8, 148),
+        (0x00F9, 0x00FF, 216),
+        (0x2010, 0x2010, 662),
+        (0x2011, 0x2011, 14),
+        (0x2012, 0x2012, 114),
+        (0x2015, 0x2015, 661),
+        (0x2016, 0x2016, 666),
+        (0x2018, 0x2018, 98),
+        (0x2019, 0x2019, 96),
+        (0x201A, 0x201A, 120),
+        (0x201C, 0x201C, 108),
+        (0x201D, 0x201D, 122),
+        (0x201E, 0x201E, 121),
+        (0x2020, 0x2021, 776),
+        (0x2022, 0x2022, 119),
+        (0x2025, 0x2025, 669),
+        (0x2026, 0x2026, 668),
+        (0x2030, 0x2030, 772),
+        (0x2032, 0x2033, 708),
+        (0x3000, 0x3002, 633),
+        (0x3003, 0x3003, 655),
+        (0x3005, 0x3007, 657),
+        (0x3008, 0x3011, 682),
+        (0x3012, 0x3012, 735),
+        (0x3013, 0x3013, 740),
+        (0x3014, 0x3015, 676),
+        (0x301C, 0x301C, 665),
+        (0x3041, 0x3093, 842),
+        (0x309B, 0x309C, 643),
+        (0x309D, 0x309E, 653),
+        (0x30A1, 0x30F6, 925),
+        (0x30FB, 0x30FB, 638),
+        (0x30FC, 0x30FC, 660),
+        (0x30FD, 0x30FE, 651),
+        (0xFF01, 0xFF01, 642),
+        (0xFF03, 0xFF03, 716),
+        (0xFF04, 0xFF04, 712),
+        (0xFF05, 0xFF05, 715),
+        (0xFF06, 0xFF06, 717),
+        (0xFF08, 0xFF09, 674),
+        (0xFF0A, 0xFF0A, 718),
+        (0xFF0B, 0xFF0B, 692),
+        (0xFF0C, 0xFF0C, 636),
+        (0xFF0D, 0xFF0D, 693),
+        (0xFF0E, 0xFF0E, 637),
+        (0xFF0F, 0xFF0F, 663),
+        (0xFF10, 0xFF19, 780),
+        (0xFF1A, 0xFF1B, 639),
+        (0xFF1C, 0xFF1C, 699),
+        (0xFF1D, 0xFF1D, 697),
+        (0xFF1E, 0xFF1E, 700),
+        (0xFF1F, 0xFF1F, 641),
+        (0xFF20, 0xFF20, 719),
+        (0xFF21, 0xFF3A, 790),
+        (0xFF3B, 0xFF3B, 678),
+        (0xFF3C, 0xFF3C, 664),
+        (0xFF3D, 0xFF3D, 679),
+        (0xFF3E, 0xFF3E, 648),
+        (0xFF3F, 0xFF3F, 650),
+        (0xFF40, 0xFF40, 646),
+        (0xFF41, 0xFF5A, 816),
+        (0xFF5B, 0xFF5B, 680),
+        (0xFF5C, 0xFF5C, 667),
+        (0xFF5D, 0xFF5D, 681),
+        (0xFF5E, 0xFF5E, 665),
+        (0xFF61, 0xFF9F, 327),
+    ];
+    let code = u16::try_from(ch as u32).ok()?;
+    let at = RANGES.partition_point(|&(_, last, _)| last < code);
+    let &(first, last, cid) = RANGES.get(at)?;
+    (first..=last).contains(&code).then(|| cid + (code - first))
 }
 
 /// Wordings for a placeholder, longest first, so the fullest one that fits at a
@@ -1385,30 +1702,6 @@ fn notes(page_no: usize, lang: Lang) -> Vec<String> {
             format!("p.{n}"),
         ],
     }
-}
-
-/// The font entries a placeholder page needs in its resource dictionary.
-fn font_resources(
-    latin: usize,
-    cjk: Option<usize>,
-    mincho: Option<usize>,
-    pmincho: Option<usize>,
-    pgothic: Option<usize>,
-) -> String {
-    let mut fonts = format!("/FA {latin} 0 R");
-    if let Some(j) = cjk {
-        fonts.push_str(&format!(" /FJ {j} 0 R"));
-    }
-    if let Some(m) = mincho {
-        fonts.push_str(&format!(" /FM {m} 0 R"));
-    }
-    if let Some(p) = pmincho {
-        fonts.push_str(&format!(" /FP {p} 0 R"));
-    }
-    if let Some(g) = pgothic {
-        fonts.push_str(&format!(" /FG {g} 0 R"));
-    }
-    fonts
 }
 
 /// Rough width of a string in em units, for fitting text to a page.
@@ -1796,6 +2089,7 @@ fn draw_page(
     font: Option<&ttf::Font>,
     used: &mut BTreeMap<u16, char>,
     glyph_widths: &mut BTreeMap<u16, u16>,
+    advances: &mut Advances,
     remapper: &mut Option<subsetter::GlyphRemapper>,
 ) -> Drawn {
     draw_page_with_viewbox(
@@ -1810,6 +2104,7 @@ fn draw_page(
         font,
         used,
         glyph_widths,
+        advances,
         remapper,
         None,
     )
@@ -1832,6 +2127,7 @@ fn draw_page_with_viewbox(
     font: Option<&ttf::Font>,
     used: &mut BTreeMap<u16, char>,
     glyph_widths: &mut BTreeMap<u16, u16>,
+    advances: &mut Advances,
     remapper: &mut Option<subsetter::GlyphRemapper>,
     viewbox: Option<Rect>,
 ) -> Drawn {
@@ -2165,6 +2461,7 @@ fn draw_page_with_viewbox(
                     font,
                     used,
                     glyph_widths,
+                    advances,
                     remapper,
                     &mut fill_colour,
                 );
@@ -2205,6 +2502,7 @@ fn draw_display_page<D: PageDecoder + ?Sized>(
     font: Option<&ttf::Font>,
     used: &mut BTreeMap<u16, char>,
     glyph_widths: &mut BTreeMap<u16, u16>,
+    advances: &mut Advances,
     remapper: &mut Option<subsetter::GlyphRemapper>,
 ) -> DisplayRender {
     let paper = display.paper.unwrap_or((21000, 29700));
@@ -2296,6 +2594,7 @@ fn draw_display_page<D: PageDecoder + ?Sized>(
                         font,
                         used,
                         glyph_widths,
+                        advances,
                         remapper,
                         viewbox,
                     );
@@ -2334,6 +2633,7 @@ fn draw_display_page<D: PageDecoder + ?Sized>(
         font,
         used,
         glyph_widths,
+        advances,
         remapper,
         display.rotation,
     );
@@ -2489,6 +2789,7 @@ fn draw_overlay_list<D: PageDecoder + ?Sized>(
     font: Option<&ttf::Font>,
     used: &mut BTreeMap<u16, char>,
     glyph_widths: &mut BTreeMap<u16, u16>,
+    advances: &mut Advances,
     remapper: &mut Option<subsetter::GlyphRemapper>,
     rotation: u16,
 ) -> Drawn {
@@ -2562,6 +2863,7 @@ fn draw_overlay_list<D: PageDecoder + ?Sized>(
             font,
             used,
             glyph_widths,
+            advances,
             remapper,
             None,
         );
@@ -2863,6 +3165,7 @@ fn draw_text(
     font: Option<&ttf::Font>,
     used: &mut BTreeMap<u16, char>,
     glyph_widths: &mut BTreeMap<u16, u16>,
+    advances: &mut Advances,
     remapper: &mut Option<subsetter::GlyphRemapper>,
     fill_colour: &mut Option<(u8, u8, u8)>,
 ) -> usize {
@@ -2893,6 +3196,11 @@ fn draw_text(
     let base_y = py(text_y);
     let mut placed = 0usize;
     let mut last_x: Option<f32> = None;
+    // 字送りは横書きの行でだけ字幅を表す。回転した行と縦書きの字は、
+    // 次の字までの距離を横方向に測っても字幅にならない。
+    let measured = !upright_vertical && t.escapement == 0;
+    // 直前に置いた字の添字、宣言幅の対象（フォント資源と符号）、x座標。
+    let mut previous: Option<(usize, Option<WidthKey>, f32)> = None;
     for (i, ch) in t.chars.iter().enumerate() {
         if *ch == '\u{0}' {
             continue;
@@ -2910,8 +3218,20 @@ fn draw_text(
             (FontKind::Latin, true) => "/FA",
             (FontKind::JapaneseProportional, true) => "/FP",
             (FontKind::JapaneseProportionalGothic, true) => "/FG",
-            (FontKind::Japanese, true) => "/FM",
+            // A fixed-pitch run is MS Mincho throughout, and `/FM` is that
+            // face for every character. Switching to `/FJ`, an identical
+            // font, at each kana would make readers break the words there.
+            (FontKind::Japanese, _) => "/FM",
+            (FontKind::JapaneseProportional, false) => "/FJP",
+            (FontKind::JapaneseProportionalGothic, false) => "/FJG",
             (_, false) => "/FJ",
+        };
+        // 埋め込みフォントは自身の字幅を持つ。名前だけのフォントは、
+        // 原本の字送りから宣言幅を決めるため符号を控える。
+        let width_key = match (font, embedded_latin) {
+            (Some(_), true) => None,
+            (_, false) => japan1_cid(*ch).map(|cid| (&text_font[1..], cid)),
+            (None, true) => Some(("FA", *ch as u16)),
         };
         let mut hex = String::from("<");
         match (font, embedded_latin) {
@@ -2952,9 +3272,32 @@ fn draw_text(
             out.push_str("0 Tr\n");
         }
         out.push_str("ET\n");
+        if measured && placed == 0 {
+            advances.continue_line(x, base_y, size);
+        }
+        if let Some((before, Some((resource, code)), before_x)) = previous {
+            if measured && before + 1 == i {
+                advances.observe(resource, code, (x - before_x) / size * 1000.0);
+            }
+        }
+        if let Some((resource, code)) = width_key {
+            advances.drawn(resource, code);
+        }
+        previous = Some((i, width_key, x));
         last_x = Some(x + size * if (*ch as u32) < 0x100 { 0.55 } else { 1.0 });
         placed += 1;
     }
+    // 次の行片が同じ行で続くなら、この行片の最後の字の幅を測れる。
+    advances.tail = match previous {
+        Some((_, Some(key), x)) if measured => Some(Tail {
+            key,
+            x,
+            y: base_y,
+            size,
+        }),
+        _ if placed == 0 => advances.tail,
+        _ => None,
+    };
     if t.underline && t.escapement == 0 {
         if let (Some(first), Some(last)) = (t.xs.first(), last_x) {
             let y = base_y - size * 0.12;
@@ -3287,5 +3630,210 @@ mod tests {
         stamp.device = (2560, 1440);
         stamp.frame_mm100 = (1909, 1909);
         assert!(super::member_viewbox(Some((0, 0, 1909, 1909)), &stamp).is_some());
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::{draw_text, japan1_cid, Advances};
+    use crate::domain::rendering::{FontKind, Text};
+    use std::collections::BTreeMap;
+
+    fn run(chars: &str, kind: FontKind, xs: &[f32], size: f32) -> Text {
+        Text {
+            xs: xs.to_vec(),
+            y: 100.0,
+            chars: chars.chars().collect(),
+            font_kind: kind,
+            size,
+            escapement: 0,
+            rgb: (0, 0, 0),
+            order: 0,
+            bold: false,
+            underline: false,
+        }
+    }
+
+    fn draw(t: &Text, advances: &mut Advances) -> String {
+        let mut out = String::new();
+        draw_text(
+            t,
+            |x| x,
+            |y| y,
+            1.0,
+            1.0,
+            false,
+            &mut out,
+            None,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            advances,
+            &mut None,
+            &mut None,
+        );
+        out
+    }
+
+    #[test]
+    fn the_cmap_gives_latin_kana_and_full_width_forms_their_japan1_cids() {
+        assert_eq!(japan1_cid(' '), Some(1));
+        assert_eq!(japan1_cid('A'), Some(34));
+        assert_eq!(japan1_cid('\\'), Some(97));
+        assert_eq!(japan1_cid('~'), Some(100));
+        assert_eq!(japan1_cid('あ'), Some(843));
+        assert_eq!(japan1_cid('ア'), Some(926));
+        assert_eq!(japan1_cid('０'), Some(780));
+        assert_eq!(japan1_cid('ｱ'), Some(343));
+        // Kanji are an em wide and need no width of their own.
+        assert_eq!(japan1_cid('漢'), None);
+        assert_eq!(japan1_cid('😀'), None);
+    }
+
+    #[test]
+    fn half_width_digits_in_a_japanese_run_are_declared_half_an_em() {
+        let mut advances = Advances::default();
+        let out = draw(
+            &run("2017", FontKind::Japanese, &[0.0, 5.0, 10.0, 15.0], 10.0),
+            &mut advances,
+        );
+        assert!(out.contains("/FM 10.00 Tf"), "{out}");
+        // '0' '1' '2' are CIDs 17 to 19, '7' is 24; the last digit is never
+        // followed but is half width all the same.
+        assert_eq!(advances.cid_widths("FM"), " /W [17 [500 500 500] 24 [500]]");
+        assert_eq!(advances.cid_widths("FJ"), "");
+    }
+
+    #[test]
+    fn a_fixed_pitch_run_stays_in_one_font_across_kana_and_digits() {
+        let mut advances = Advances::default();
+        let out = draw(
+            &run(
+                "令和3年",
+                FontKind::Japanese,
+                &[0.0, 10.0, 20.0, 25.0],
+                10.0,
+            ),
+            &mut advances,
+        );
+        assert_eq!(out.matches("/FM 10.00 Tf").count(), 4, "{out}");
+    }
+
+    #[test]
+    fn proportional_kana_get_the_width_the_source_set_them_at() {
+        let mut advances = Advances::default();
+        draw(
+            &run(
+                "ここ",
+                FontKind::JapaneseProportionalGothic,
+                &[0.0, 8.0],
+                10.0,
+            ),
+            &mut advances,
+        );
+        assert_eq!(advances.cid_widths("FJG"), " /W [860 [800]]");
+        assert_eq!(advances.cid_widths("FJ"), "");
+    }
+
+    #[test]
+    fn rotated_and_vertical_text_says_nothing_of_widths() {
+        let mut advances = Advances::default();
+        let mut t = run("ここ", FontKind::JapaneseProportional, &[0.0, 7.0], 10.0);
+        t.escapement = 900;
+        draw(&t, &mut advances);
+        // Drawn, so known, but its advance along x is not its width; kana
+        // CIDs lie above the half-width range and keep the default.
+        assert_eq!(advances.cid_widths("FJP"), "");
+    }
+
+    #[test]
+    fn latin_widths_follow_the_source_and_fill_gaps_with_the_middle() {
+        let mut advances = Advances::default();
+        assert_eq!(advances.latin_widths(), "");
+        draw(
+            &run("ii", FontKind::Latin, &[0.0, 3.0], 10.0),
+            &mut advances,
+        );
+        assert_eq!(
+            advances.latin_widths(),
+            " /FirstChar 105 /LastChar 105 /Widths [300]"
+        );
+        draw(
+            &run("aci", FontKind::Latin, &[0.0, 5.0, 10.0], 10.0),
+            &mut advances,
+        );
+        // 'b' was never drawn and takes the middle of 500, 500 and 300.
+        assert_eq!(
+            advances.latin_widths(),
+            " /FirstChar 97 /LastChar 105 /Widths [500 500 500 500 500 500 500 500 300]"
+        );
+    }
+
+    #[test]
+    fn a_run_that_ends_a_character_short_of_the_next_one_measures_it() {
+        let mut advances = Advances::default();
+        draw(
+            &run("abc", FontKind::Latin, &[0.0, 5.0, 10.0], 10.0),
+            &mut advances,
+        );
+        draw(
+            &run("E-", FontKind::Latin, &[20.0, 26.0], 10.0),
+            &mut advances,
+        );
+        draw(
+            &run("Mail", FontKind::Latin, &[29.0, 37.0, 42.0, 45.0], 10.0),
+            &mut advances,
+        );
+        let widths = advances.latin_widths();
+        let values: Vec<&str> = widths
+            .split('[')
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']')
+            .split(' ')
+            .collect();
+        // '-' (45) ended a run that "Mail" picked up 0.3 em later.
+        assert!(widths.starts_with(" /FirstChar 45 "), "{widths}");
+        assert_eq!(values[0], "300", "{widths}");
+    }
+
+    #[test]
+    fn runs_on_other_lines_or_pages_measure_nothing() {
+        let mut advances = Advances::default();
+        draw(&run("-", FontKind::Latin, &[10.0], 10.0), &mut advances);
+        let mut below = run("x", FontKind::Latin, &[12.0], 10.0);
+        below.y = 120.0;
+        draw(&below, &mut advances);
+        draw(&run("-", FontKind::Latin, &[20.0], 10.0), &mut advances);
+        advances.new_page();
+        draw(&run("y", FontKind::Latin, &[22.0], 10.0), &mut advances);
+        let mut rotated = run("z", FontKind::Latin, &[24.0], 10.0);
+        rotated.escapement = 900;
+        draw(&rotated, &mut advances);
+        // Each run began on another line, on another page or turned, so
+        // none of them says how wide the character before it was.
+        assert!(advances.ends.is_empty(), "{:?}", advances.ends);
+    }
+
+    #[test]
+    fn one_width_serves_two_faces_that_share_a_font() {
+        // Two faces set the same letter 0.55 and 0.67 em apart. A width
+        // from either cluster alone leaves the other a gap or an overlap
+        // that readers break words at; one between keeps both whole.
+        let mut seen = vec![550u16; 5];
+        seen.extend([670u16; 5]);
+        let w = Advances::width(&seen).unwrap();
+        assert!((670 - 80..=550 + 180).contains(&w), "{w}");
+
+        let mut seen = vec![800u16; 3];
+        seen.extend([1000u16; 3]);
+        let w = Advances::width(&seen).unwrap();
+        assert!((1000 - 80..=800 + 180).contains(&w), "{w}");
+    }
+
+    #[test]
+    fn one_face_gets_its_own_advance_and_spread_text_is_capped() {
+        assert_eq!(Advances::width(&[500, 500, 501, 499, 500]), Some(500));
+        assert_eq!(Advances::width(&[1500, 1500]), Some(1000));
+        assert_eq!(Advances::width(&[]), None);
     }
 }
